@@ -7,214 +7,154 @@
 
   // ═══════════════════════════════════════════════════════════════════════════
   //  PAGE-CONTEXT INJECTED SCRIPT
-  //  Intercepts fetch() + XHR to read spin API results (W/L per thimble)
-  //  Intercepts requestAnimationFrame for live canvas barrel tracking
+  //  • Intercepts fetch() + XHR  →  captures Evoplay spin API results
+  //  • Intercepts requestAnimationFrame  →  live barrel position + velocity
   // ═══════════════════════════════════════════════════════════════════════════
-  const PAGE_SCRIPT = `(function () {
-    if (window.__tbDone) return;
-    window.__tbDone = true;
+  const PAGE_SCRIPT = `(function(){
+    if(window.__tbDone)return; window.__tbDone=true;
 
-    // ── Fetch interception ──────────────────────────────────────────────────
-    var origFetch = window.fetch;
-    window.fetch = function () {
-      var args = arguments;
-      return origFetch.apply(this, args).then(function (resp) {
-        var clone = resp.clone();
-        clone.text().then(function (text) {
-          try { window.postMessage({ __tb: 1, t: 'api', d: JSON.parse(text) }, '*'); }
-          catch (e) {}
+    /* ── fetch interception ───────────────────────────────────────────── */
+    var oF=window.fetch;
+    window.fetch=function(){
+      var a=arguments;
+      return oF.apply(this,a).then(function(r){
+        r.clone().text().then(function(t){
+          try{window.postMessage({__tb:1,t:'api',d:JSON.parse(t)},'*');}catch(e){}
         }).catch(function(){});
-        return resp;
+        return r;
       });
     };
 
-    // ── XHR interception ────────────────────────────────────────────────────
-    var origOpen = XMLHttpRequest.prototype.open;
-    var origSend = XMLHttpRequest.prototype.send;
-
-    XMLHttpRequest.prototype.open = function (method, url) {
-      this.__tbUrl = url;
-      return origOpen.apply(this, arguments);
+    /* ── XHR interception ─────────────────────────────────────────────── */
+    var oO=XMLHttpRequest.prototype.open, oS=XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open=function(m,u){this.__u=u;return oO.apply(this,arguments);};
+    XMLHttpRequest.prototype.send=function(){
+      this.addEventListener('load',function(){
+        if(!this.responseText)return;
+        try{window.postMessage({__tb:1,t:'api',d:JSON.parse(this.responseText)},'*');}catch(e){}
+      });
+      return oS.apply(this,arguments);
     };
 
-    XMLHttpRequest.prototype.send = function () {
-      var xhr = this;
-      xhr.addEventListener('load', function () {
-        if (!xhr.responseText) return;
-        try { window.postMessage({ __tb: 1, t: 'api', d: JSON.parse(xhr.responseText) }, '*'); }
-        catch (e) {}
-      });
-      return origSend.apply(this, arguments);
-    };
+    /* ── rAF barrel tracker ───────────────────────────────────────────── */
+    var AW=128,AH=64;
+    var az=document.createElement('canvas');az.width=AW;az.height=AH;
+    var ac=az.getContext('2d');
+    var gc=null,tick=0,rdy=false;
 
-    // ── Canvas barrel tracker (rAF) ─────────────────────────────────────────
-    var AW = 128, AH = 64;
-    var analyser = document.createElement('canvas');
-    analyser.width = AW; analyser.height = AH;
-    var actx = analyser.getContext('2d');
+    // Per-blob state: {id,x,vx}
+    var blobs=null,nid=0,MAXV=AW*0.25;
 
-    var gameCanvas = null;
-    var tick = 0;
-    var gameReady = false;
+    // Rolling average speed (for shuffle-end detection)
+    var speedHistory=[];
+    var SPEED_WIN=20; // frames to average
 
-    // Blob tracking state
-    var blobs = null;  // [{id, x, vx}]
-    var nextId = 0;
-    var MAX_V  = AW * 0.2;
-
-    function findCanvas() {
-      var all = [].slice.call(document.querySelectorAll('canvas'));
-      return all.sort(function (a, b) { return b.width * b.height - a.width * a.height; })[0] || null;
+    function findGC(){
+      var a=[].slice.call(document.querySelectorAll('canvas'));
+      return a.sort(function(x,y){return y.width*y.height-x.width*x.height;})[0]||null;
     }
 
-    function detectPeaks(data) {
-      var y1 = Math.floor(AH * 0.10), y2 = Math.floor(AH * 0.88);
-      var scores = new Float32Array(AW);
-
-      for (var x = 0; x < AW; x++) {
-        var s = 0;
-        for (var y = y1; y < y2; y++) {
-          var i = (y * AW + x) * 4;
-          var r = data[i], g = data[i+1], b = data[i+2];
-          // Barrel brown — solid
-          if (r > 70 && g > 25 && g < 150 && b < 95 && r > g + 14 && g > b + 5)  s += 1.0;
-          // Barrel motion-blur streak (lighter, less saturated brown)
-          if (r > 40 && g > 15 && g < 130 && b < 75 && r > g + 8)                 s += 0.35;
-          // Dark metal band
-          if (r < 60 && g < 60 && b < 60 && r > 4 && (r + g + b) < 110)           s += 0.20;
+    function detectPeaks(data){
+      var y1=Math.floor(AH*0.08),y2=Math.floor(AH*0.92);
+      var sc=new Float32Array(AW);
+      for(var x=0;x<AW;x++){
+        var s=0;
+        for(var y=y1;y<y2;y++){
+          var i=(y*AW+x)*4,r=data[i],g=data[i+1],b=data[i+2];
+          if(r>70&&g>25&&g<150&&b<95&&r>g+14&&g>b+5) s+=1.0;
+          if(r>36&&g>12&&g<130&&b<70&&r>g+7)         s+=0.28;
+          if(r<58&&g<58&&b<58&&r>4&&r+g+b<105)       s+=0.18;
         }
-        scores[x] = s;
+        sc[x]=s;
       }
-
-      // Smooth
-      var sm = new Float32Array(AW);
-      for (var x = 0; x < AW; x++) {
-        var s2 = 0, c = 0;
-        for (var d = -7; d <= 7; d++) {
-          var xi = x + d;
-          if (xi >= 0 && xi < AW) { s2 += scores[xi]; c++; }
-        }
-        sm[x] = s2 / c;
+      var sm=new Float32Array(AW);
+      for(var x=0;x<AW;x++){
+        var s2=0,c=0;
+        for(var d=-7;d<=7;d++){var xi=x+d;if(xi>=0&&xi<AW){s2+=sc[xi];c++;}}
+        sm[x]=s2/c;
       }
-
-      // Find 3 peaks (min separation 17% AW)
-      var minSep = Math.floor(AW * 0.17);
-      var used   = new Uint8Array(AW);
-      var peaks  = [];
-      for (var n = 0; n < 3; n++) {
-        var best = -1, bestV = 0;
-        for (var i = 0; i < AW; i++) {
-          if (!used[i] && sm[i] > bestV) { best = i; bestV = sm[i]; }
-        }
-        if (best < 0 || bestV < 1.0) break;
-        peaks.push(best);
-        for (var j = Math.max(0, best - minSep); j < Math.min(AW, best + minSep); j++) used[j] = 1;
+      var sep=Math.floor(AW*0.17),used=new Uint8Array(AW),pk=[];
+      for(var n=0;n<3;n++){
+        var bx=-1,bv=0;
+        for(var i=0;i<AW;i++){if(!used[i]&&sm[i]>bv){bx=i;bv=sm[i];}}
+        if(bx<0||bv<0.85)break;
+        pk.push(bx);
+        for(var j=Math.max(0,bx-sep);j<Math.min(AW,bx+sep);j++)used[j]=1;
       }
-
-      if (peaks.length < 3) return null;
-      peaks.sort(function (a, b) { return a - b; });
-      return peaks;
+      if(pk.length<3)return null;
+      pk.sort(function(a,b){return a-b;});
+      return pk;
     }
 
-    function trackBlobs(peaks, dt) {
-      if (!blobs) {
-        if (!peaks) return null;
-        blobs = peaks.map(function (x) { return { id: nextId++, x: x, vx: 0 }; });
-        return { px: peaks, ids: blobs.map(function (b) { return b.id; }) };
+    function trackBlobs(pk,dt){
+      if(!blobs){
+        if(!pk)return null;
+        blobs=pk.map(function(x){return{id:nid++,x:x,vx:0};});
+        return{px:pk.slice(),ids:blobs.map(function(b){return b.id;}),avgSpeed:0};
       }
-
-      if (!peaks) {
-        // Blur frame: advance by velocity with friction
-        blobs.forEach(function (b) {
-          b.x  = Math.max(0, Math.min(AW - 1, b.x + b.vx * dt));
-          b.vx *= 0.80;
-        });
-        return { px: blobs.map(function (b) { return b.x; }), ids: blobs.map(function (b) { return b.id; }) };
+      if(!pk){
+        blobs.forEach(function(b){b.x=Math.max(0,Math.min(AW-1,b.x+b.vx*dt));b.vx*=0.76;});
+        return{px:blobs.map(function(b){return b.x;}),ids:blobs.map(function(b){return b.id;}),avgSpeed:avgBlobSpeed()};
       }
-
-      // Match peaks to blobs by nearest predicted position
-      var predicted = blobs.map(function (b) { return b.x + b.vx * dt; });
-      var matched   = new Array(peaks.length).fill(-1);
-      var usedBlob  = new Array(blobs.length).fill(false);
-
-      peaks.forEach(function (px, pi) {
-        var best = -1, bestDist = AW;
-        predicted.forEach(function (pred, bi) {
-          if (usedBlob[bi]) return;
-          var d = Math.abs(px - pred);
-          if (d < bestDist) { bestDist = d; best = bi; }
-        });
-        if (best >= 0) { matched[pi] = best; usedBlob[best] = true; }
+      var pred=blobs.map(function(b){return b.x+b.vx*dt;});
+      var mat=new Array(pk.length).fill(-1),ub=new Array(blobs.length).fill(false);
+      pk.forEach(function(px,pi){
+        var bd=-1,bdi=AW;
+        pred.forEach(function(p,bi){if(!ub[bi]){var d=Math.abs(px-p);if(d<bdi){bdi=d;bd=bi;}}});
+        if(bd>=0){mat[pi]=bd;ub[bd]=true;}
       });
-
-      // Update matched blobs
-      peaks.forEach(function (px, pi) {
-        var bi = matched[pi];
-        if (bi < 0) return;
-        var b  = blobs[bi];
-        var newVx = Math.max(-MAX_V, Math.min(MAX_V, (px - b.x) / dt));
-        b.vx  = b.vx * 0.35 + newVx * 0.65;
-        b.x   = px;
+      pk.forEach(function(px,pi){
+        var bi=mat[pi];if(bi<0)return;
+        var b=blobs[bi],nv=Math.max(-MAXV,Math.min(MAXV,(px-b.x)/dt));
+        b.vx=b.vx*0.30+nv*0.70;b.x=px;
       });
-
-      // Advance unmatched blobs by velocity
-      blobs.forEach(function (b, bi) {
-        if (usedBlob[bi]) return;
-        b.x  = Math.max(0, Math.min(AW - 1, b.x + b.vx * dt));
-        b.vx *= 0.80;
+      blobs.forEach(function(b,bi){
+        if(ub[bi])return;
+        b.x=Math.max(0,Math.min(AW-1,b.x+b.vx*dt));b.vx*=0.76;
       });
-
-      return {
-        px:  peaks,
-        ids: peaks.map(function (_, pi) { return matched[pi] >= 0 ? blobs[matched[pi]].id : -1; })
-      };
+      return{px:pk,ids:pk.map(function(_,pi){return mat[pi]>=0?blobs[mat[pi]].id:-1;}),avgSpeed:avgBlobSpeed()};
     }
 
-    var origRAF  = window.requestAnimationFrame;
-    var lastTime = 0;
+    function avgBlobSpeed(){
+      if(!blobs)return 0;
+      var s=0;blobs.forEach(function(b){s+=Math.abs(b.vx);});
+      return s/blobs.length;
+    }
 
-    window.requestAnimationFrame = function (cb) {
-      return origRAF(function (time) {
-        cb(time);  // game renders first
-
-        tick++;
-        if (tick % 2 !== 0) return;  // ~30fps analysis
-
-        var dt = lastTime ? Math.max(0.5, Math.min(4, (time - lastTime) / 16.67)) : 1;
-        lastTime = time;
-
-        if (!gameCanvas) gameCanvas = findCanvas();
-        if (!gameCanvas || gameCanvas.width < 150) return;
-
-        try {
-          actx.clearRect(0, 0, AW, AH);
-          actx.drawImage(gameCanvas, 0, 0, AW, AH);
-          var imgData = actx.getImageData(0, 0, AW, AH);
-
-          if (!gameReady) {
-            var d2 = imgData.data;
-            for (var i = 0; i < d2.length; i += 4) {
-              if (d2[i] > 20 || d2[i+1] > 20 || d2[i+2] > 20) { gameReady = true; break; }
-            }
-            if (!gameReady) return;
-            window.postMessage({ __tb: 1, t: 'ready' }, '*');
+    var oRAF=window.requestAnimationFrame,lt=0;
+    window.requestAnimationFrame=function(cb){
+      return oRAF(function(t){
+        cb(t);
+        tick++;if(tick%2!==0)return;
+        var dt=lt?Math.max(0.5,Math.min(4,(t-lt)/16.67)):1;lt=t;
+        if(!gc)gc=findGC();
+        if(!gc||gc.width<150)return;
+        try{
+          ac.clearRect(0,0,AW,AH);ac.drawImage(gc,0,0,AW,AH);
+          var id=ac.getImageData(0,0,AW,AH);
+          if(!rdy){
+            var d=id.data;
+            for(var i=0;i<d.length;i+=4){if(d[i]>20||d[i+1]>20||d[i+2]>20){rdy=true;break;}}
+            if(!rdy)return;
+            window.postMessage({__tb:1,t:'ready'},'*');
           }
+          var pk=detectPeaks(id.data),res=trackBlobs(pk,dt);
+          if(!res)return;
 
-          var peaks  = detectPeaks(imgData.data);
-          var result = trackBlobs(peaks, dt);
-          if (!result) return;
+          // Compute rolling average speed
+          speedHistory.push(res.avgSpeed);
+          if(speedHistory.length>SPEED_WIN)speedHistory.shift();
+          var rollingSpeed=speedHistory.reduce(function(a,b){return a+b;},0)/speedHistory.length;
 
           window.postMessage({
-            __tb: 1, t: 'pos',
-            px: result.px, ids: result.ids,
-            cw: gameCanvas.width, ch: gameCanvas.height,
-            aw: AW, ah: AH
-          }, '*');
-
-        } catch (e) {}
+            __tb:1,t:'pos',
+            px:res.px,ids:res.ids,
+            avgSpeed:rollingSpeed,
+            cw:gc.width,ch:gc.height,aw:AW,ah:AH
+          },'*');
+        }catch(e){}
       });
     };
-
   })();`;
 
   const s = document.createElement('script');
@@ -223,67 +163,75 @@
   s.remove();
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  CONTENT-SCRIPT OVERLAY
+  //  CONTENT-SCRIPT UI
   // ═══════════════════════════════════════════════════════════════════════════
 
   const COLORS = [
-    { name: 'RED',   bg: 'rgba(210,30,30,0.93)',  border: '#ff6b6b', glow: 'rgba(220,38,38,0.5)'  },
-    { name: 'BLUE',  bg: 'rgba(29,78,216,0.93)',  border: '#60a5fa', glow: 'rgba(37,99,235,0.5)'  },
-    { name: 'GREEN', bg: 'rgba(21,128,61,0.93)',  border: '#4ade80', glow: 'rgba(22,163,74,0.5)'  },
+    { name:'RED',   bg:'rgba(210,30,30,0.92)',  border:'#ff6b6b', glow:'rgba(220,38,38,0.5)' },
+    { name:'BLUE',  bg:'rgba(29,78,216,0.92)',  border:'#60a5fa', glow:'rgba(37,99,235,0.5)' },
+    { name:'GREEN', bg:'rgba(21,128,61,0.92)',  border:'#4ade80', glow:'rgba(22,163,74,0.5)' },
   ];
 
   let overlay    = null;
-  let labelEls   = [];   // outer wrapper divs
-  let badgeEls   = [];   // inner badge divs
+  let labelEls   = [];   // coloured name badges
+  let badgeEls   = [];
+  let arrowEls   = [];   // "TAP" arrow indicators (separate from colour labels)
   let gameCanvas = null;
   let gameReady  = false;
 
-  // Blob-id → colour-index (stable for this round)
+  // Blob-id → colour-index
   const colourMap = new Map();
-  let   nextColour = 0;
+  let nextColour  = 0;
 
-  // Last confirmed canvas-blob positions
-  let lastPx  = null;
-  let lastIds = null;
-  let lastAW  = 128;
+  // Latest tracked state
+  let lastPx      = null;  // [leftX, midX, rightX] in analysis-canvas coords
+  let lastIds     = null;
+  let lastAW      = 128;
+  let lastCW      = 0;
+  let lastCH      = 0;
 
-  // Spin result from API
-  let spinResult  = null;  // ['W','L','W'] — left/mid/right final state
-  let spinTimer   = null;
+  // Spin result
+  let situation   = null;  // ['W','L','W']
+  let ballCount   = 0;     // 1 or 2
 
-  // ── Canvas lookup ────────────────────────────────────────────────────────────
-  function getGameCanvas() {
+  // Shuffle-end state machine
+  const STILL_SPEED   = 0.6;   // px/frame — below this = "not moving"
+  const STILL_NEEDED  = 18;    // consecutive still-frames before reveal
+  let   stillFrames   = 0;
+  let   shuffleActive = false;  // true after API response, until reveal shown
+  let   revealShown   = false;
+  let   revealTimer   = null;
+
+  // ── Canvas ─────────────────────────────────────────────────────────────────
+  function getGC() {
     if (gameCanvas && gameCanvas.isConnected) return gameCanvas;
     const all = Array.from(document.querySelectorAll('canvas'));
-    gameCanvas = all.sort((a,b) => b.width*b.height - a.width*a.height)[0] || null;
+    gameCanvas = all.sort((a,b)=>b.width*b.height-a.width*a.height)[0]||null;
     return gameCanvas;
   }
 
-  // ── Build overlay ─────────────────────────────────────────────────────────────
+  // ── Build overlay ──────────────────────────────────────────────────────────
   function buildOverlay() {
     if (overlay) return;
-    if (!getGameCanvas()) return;
+    if (!getGC()) return;
 
     overlay = document.createElement('div');
     overlay.id = '__thimble_overlay__';
     overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:2147483647;overflow:hidden';
     document.documentElement.appendChild(overlay);
 
+    // ── Colour labels (track thimble identity during shuffle) ──────────────
     COLORS.forEach((c) => {
       const wrap = document.createElement('div');
-      wrap.style.cssText = 'position:fixed;pointer-events:none;transition:left 0.07s linear,top 0.07s linear;display:flex;flex-direction:column;align-items:center;gap:2px';
+      wrap.style.cssText = 'position:fixed;pointer-events:none;transition:left 0.06s linear,top 0.06s linear;display:flex;align-items:center';
 
       const badge = document.createElement('div');
       badge.style.cssText = [
-        `background:${c.bg}`,
-        `border:2px solid ${c.border}`,
-        'color:#fff',
-        "font-family:'Arial Black',Arial,sans-serif",
-        'font-size:13px','font-weight:900','letter-spacing:1px',
-        'padding:5px 14px','border-radius:22px',
-        `box-shadow:0 0 10px ${c.glow},0 2px 8px rgba(0,0,0,0.65)`,
-        'white-space:nowrap','text-shadow:0 1px 4px rgba(0,0,0,0.7)',
-        'user-select:none','transition:box-shadow 0.3s ease',
+        `background:${c.bg}`,`border:2px solid ${c.border}`,'color:#fff',
+        "font-family:'Arial Black',Arial,sans-serif",'font-size:12px',
+        'font-weight:900','letter-spacing:1px','padding:4px 12px',
+        'border-radius:20px',`box-shadow:0 0 8px ${c.glow},0 2px 6px rgba(0,0,0,0.6)`,
+        'white-space:nowrap','text-shadow:0 1px 3px rgba(0,0,0,0.7)','user-select:none',
       ].join(';');
       badge.textContent = c.name;
 
@@ -292,89 +240,147 @@
       labelEls.push(wrap);
       badgeEls.push(badge);
     });
+
+    // ── TAP arrows (one per slot, shown only when result known) ───────────
+    for (let i = 0; i < 3; i++) {
+      const arrow = document.createElement('div');
+      arrow.style.cssText = [
+        'position:fixed','pointer-events:none','display:none',
+        'flex-direction:column','align-items:center','gap:2px',
+        'transition:left 0.1s ease,top 0.1s ease',
+      ].join(';');
+
+      // Pulsing circle
+      const circle = document.createElement('div');
+      circle.style.cssText = [
+        'width:48px','height:48px','border-radius:50%',
+        'background:rgba(255,210,0,0.95)','border:3px solid #fff',
+        'box-shadow:0 0 0 4px rgba(255,210,0,0.5),0 0 24px 8px rgba(255,165,0,0.7)',
+        'display:flex','align-items:center','justify-content:center',
+        'animation:__tbPulse 0.7s ease-in-out infinite alternate',
+        'font-size:22px','user-select:none',
+      ].join(';');
+      circle.textContent = '👆';
+
+      // Label below
+      const lbl = document.createElement('div');
+      lbl.style.cssText = [
+        'background:rgba(255,210,0,0.95)','color:#000','border:2px solid #fff',
+        "font-family:'Arial Black',Arial,sans-serif",'font-size:12px',
+        'font-weight:900','padding:3px 10px','border-radius:14px',
+        'box-shadow:0 2px 8px rgba(0,0,0,0.5)','white-space:nowrap','user-select:none',
+      ].join(';');
+      lbl.textContent = 'TAP!';
+
+      arrow.appendChild(circle);
+      arrow.appendChild(lbl);
+      overlay.appendChild(arrow);
+      arrowEls.push(arrow);
+    }
+
+    // Inject keyframe animation
+    const style = document.createElement('style');
+    style.textContent = '@keyframes __tbPulse{from{transform:scale(1) translateY(0)}to{transform:scale(1.15) translateY(-4px)}}';
+    document.documentElement.appendChild(style);
   }
 
-  function placeLabel(colIdx, screenX, screenY) {
-    const el = labelEls[colIdx];
+  // ── Place colour label ─────────────────────────────────────────────────────
+  function placeLabel(ci, sx, sy) {
+    const el = labelEls[ci];
+    if (el) { el.style.left=(sx-38)+'px'; el.style.top=sy+'px'; }
+  }
+
+  // ── Place / hide TAP arrow ─────────────────────────────────────────────────
+  function showArrow(slotIdx, screenX, screenY) {
+    const el = arrowEls[slotIdx];
     if (!el) return;
-    el.style.left = (screenX - 40) + 'px';
-    el.style.top  = screenY + 'px';
+    el.style.display    = 'flex';
+    el.style.left       = (screenX - 24) + 'px';
+    el.style.top        = (screenY - 68) + 'px'; // above the colour label
   }
 
-  // ── Highlight winning labels post-shuffle ─────────────────────────────────────
-  // spinResult = ['W','L','W'] — which POSITIONS (0=left,1=mid,2=right) have balls
-  // We flash the label currently at each winning position
+  function hideArrows() {
+    arrowEls.forEach(el => { el.style.display = 'none'; });
+  }
 
-  function revealResult() {
-    if (!spinResult || !lastPx || !lastIds) return;
-    const canvas = getGameCanvas();
+  // ── Reveal: show TAP indicators on winning slots ───────────────────────────
+  //
+  //  situation[0] = left barrel  → W or L
+  //  situation[1] = mid  barrel  → W or L
+  //  situation[2] = right barrel → W or L
+  //
+  //  lastPx (sorted left→right) gives screen X of each slot.
+
+  function doReveal() {
+    if (!situation || !lastPx || lastPx.length < 3) return;
+    const canvas = getGC();
     if (!canvas) return;
     const rect   = canvas.getBoundingClientRect();
+    const labelY = rect.top + rect.height * 0.57;
 
-    // Reset all badge styles first
-    badgeEls.forEach((b, ci) => {
-      const c = COLORS[ci];
-      b.style.boxShadow = `0 0 10px ${c.glow},0 2px 8px rgba(0,0,0,0.65)`;
-      b.style.transform = '';
-      b.style.fontSize  = '13px';
+    hideArrows();
+
+    // Sort detected peaks left→right to get slot 0,1,2
+    const slots = lastPx
+      .map((x,i)=>({x,id:lastIds?lastIds[i]:-1}))
+      .sort((a,b)=>a.x-b.x);
+
+    slots.forEach((blob, slotIdx) => {
+      if (situation[slotIdx] !== 'W') return;
+      const screenX = rect.left + (blob.x / lastAW) * rect.width;
+      showArrow(slotIdx, screenX, labelY);
     });
 
-    // sorted peaks left→right give slot indices 0,1,2
-    const sorted = [...lastPx].map((x, i) => ({ x, id: lastIds[i] })).sort((a, b) => a.x - b.x);
+    revealShown = true;
 
-    sorted.forEach((blob, slotIdx) => {
-      const outcome = spinResult[slotIdx]; // 'W' or 'L'
-      if (outcome !== 'W') return;
-
-      const colIdx = colourMap.get(blob.id);
-      if (colIdx == null) return;
-
-      const badge = badgeEls[colIdx];
-      if (!badge) return;
-
-      // Pulse animation via CSS
-      badge.style.boxShadow = '0 0 0 4px #fff, 0 0 24px 8px gold, 0 0 40px 12px orange';
-      badge.style.transform = 'scale(1.18)';
-      badge.style.fontSize  = '14px';
-
-      // Reset after 2.5 s (next round starting)
-      setTimeout(() => {
-        badge.style.boxShadow = `0 0 10px ${COLORS[colIdx].glow},0 2px 8px rgba(0,0,0,0.65)`;
-        badge.style.transform = '';
-        badge.style.fontSize  = '13px';
-      }, 2500);
-    });
+    // Auto-hide after 8 s (next round)
+    if (revealTimer) clearTimeout(revealTimer);
+    revealTimer = setTimeout(resetRound, 8000);
   }
 
-  // ── API response parser ────────────────────────────────────────────────────────
-  // Evoplay spin response shape (from devtools):
-  // { spin: { situation: "W2,L1,W1", choice: 1, ... }, balance: {...}, ... }
+  // ── Reset for new round ────────────────────────────────────────────────────
+  function resetRound() {
+    hideArrows();
+    situation     = null;
+    ballCount     = 0;
+    shuffleActive = false;
+    revealShown   = false;
+    stillFrames   = 0;
+    lastPx        = null;
+    lastIds       = null;
+    colourMap.clear();
+    nextColour    = 0;
+  }
+
+  // ── Parse Evoplay API response ─────────────────────────────────────────────
+  //  { spin: { situation:"W2,L1,W1", choice:1, ... }, balance:{...} }
+  //
+  //  situation "W2,L1,W1":
+  //    split by comma → ["W2","L1","W1"]
+  //    first char of each token → ['W','L','W']
+  //    index 0 = left slot, 1 = middle, 2 = right
+  //
+  //  # of W's = 1 → one-ball mode
+  //  # of W's = 2 → two-ball mode
 
   function onApiResponse(data) {
     if (!data || typeof data !== 'object') return;
-    const flat = JSON.stringify(data).toLowerCase();
-
-    // Detect a spin result by presence of 'situation' key
-    if (!flat.includes('situation')) return;
-
-    const sit = findDeep(data, ['situation']);
-    if (!sit.length) return;
-
-    for (const val of sit) {
+    const sitVals = findDeep(data, ['situation']);
+    for (const val of sitVals) {
       if (typeof val !== 'string' || !val.includes(',')) continue;
-      // Parse "W2,L1,W1" → ['W','L','W']  (first char of each token)
-      const positions = val.split(',').map(tok => tok.trim()[0].toUpperCase());
-      if (positions.length === 3 && positions.every(p => p === 'W' || p === 'L')) {
-        spinResult = positions;
+      const parts = val.split(',').map(tok => tok.trim()[0].toUpperCase());
+      if (parts.length === 3 && parts.every(p => p==='W'||p==='L')) {
+        // New round starting — reset previous state
+        hideArrows();
+        revealShown   = false;
+        revealTimer && clearTimeout(revealTimer);
 
-        // Clear old timer
-        if (spinTimer) clearTimeout(spinTimer);
+        situation     = parts;
+        ballCount     = parts.filter(p=>p==='W').length;
+        shuffleActive = true;   // waiting for shuffle to end
+        stillFrames   = 0;
 
-        // Reveal result after shuffle animation completes
-        // Evoplay shuffle audio is ~5 s; we wait 5.5 s to be safe
-        spinTimer = setTimeout(revealResult, 5500);
-
-        // New round → reset colour assignments so blobs get fresh colours
+        // Reset colour assignments for the new round
         colourMap.clear();
         nextColour = 0;
         return;
@@ -382,71 +388,93 @@
     }
   }
 
-  function findDeep(obj, keys, depth = 0) {
-    if (depth > 10 || !obj || typeof obj !== 'object') return [];
-    const out = [];
+  function findDeep(obj, keys, depth=0) {
+    if (depth>10||!obj||typeof obj!=='object') return [];
+    const out=[];
     for (const k of Object.keys(obj)) {
       if (keys.includes(k.toLowerCase())) out.push(obj[k]);
-      out.push(...findDeep(obj[k], keys, depth + 1));
+      out.push(...findDeep(obj[k],keys,depth+1));
     }
     return out;
   }
 
-  // ── Handle position updates from injected script ──────────────────────────────
+  // ── Handle position frames ─────────────────────────────────────────────────
+  let blankFrames = 0;
+
   function onPos(ev) {
     if (!overlay) return;
-    const { px, ids, aw } = ev;
-    const canvas = getGameCanvas();
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const labelY = rect.top + rect.height * 0.57;
+    const { px, ids, avgSpeed, aw, cw, ch } = ev;
+
+    if (!px || px.length < 3) {
+      blankFrames++;
+      if (blankFrames > 25) resetRound();
+      return;
+    }
+    blankFrames = 0;
 
     lastPx  = px;
     lastIds = ids;
     lastAW  = aw;
+    lastCW  = cw;
+    lastCH  = ch;
 
+    const canvas = getGC();
+    if (!canvas) return;
+    const rect   = canvas.getBoundingClientRect();
+    const labelY = rect.top + rect.height * 0.57;
+
+    // Move colour labels
     for (let i = 0; i < 3; i++) {
-      const blobId = ids[i];
-      if (blobId == null || blobId < 0) continue;
+      const bid = ids[i];
+      if (bid == null || bid < 0) continue;
+      if (!colourMap.has(bid)) { colourMap.set(bid, nextColour%3); nextColour++; }
+      const ci = colourMap.get(bid);
+      const sx = rect.left + (px[i]/aw) * rect.width;
+      placeLabel(ci, sx, labelY);
+    }
 
-      if (!colourMap.has(blobId)) {
-        colourMap.set(blobId, nextColour % 3);
-        nextColour++;
+    // ── Shuffle-end detection ─────────────────────────────────────────────
+    // Once we have a situation AND the shuffle was active AND movement has stopped:
+    if (shuffleActive && situation && !revealShown) {
+      if (avgSpeed < STILL_SPEED) {
+        stillFrames++;
+        if (stillFrames >= STILL_NEEDED) {
+          // Shuffle has stopped — show TAP indicators
+          doReveal();
+          shuffleActive = false;
+        }
+      } else {
+        stillFrames = 0; // still moving — reset counter
       }
+    }
 
-      const colIdx  = colourMap.get(blobId);
-      const screenX = rect.left + (px[i] / aw) * rect.width;
-      placeLabel(colIdx, screenX, labelY);
+    // Keep TAP arrows aligned to detected positions even after reveal
+    if (revealShown && situation) {
+      const slots = px.map((x,i)=>({x,id:ids[i]})).sort((a,b)=>a.x-b.x);
+      slots.forEach((blob,slotIdx)=>{
+        if (situation[slotIdx] !== 'W') return;
+        const sx = rect.left+(blob.x/aw)*rect.width;
+        showArrow(slotIdx, sx, labelY);
+      });
     }
   }
 
-  // ── Message listener ───────────────────────────────────────────────────────────
-  window.addEventListener('message', function (ev) {
+  // ── Message router ─────────────────────────────────────────────────────────
+  window.addEventListener('message', function(ev) {
     if (!ev.data || !ev.data.__tb) return;
     const d = ev.data;
-
-    if (d.t === 'ready') {
-      if (!overlay) buildOverlay();
-      gameReady = true;
-    }
+    if (d.t === 'ready') { if (!overlay) buildOverlay(); gameReady = true; }
     if (d.t === 'pos' && gameReady) onPos(d);
     if (d.t === 'api') onApiResponse(d.d);
   });
 
-  // ── Boot ────────────────────────────────────────────────────────────────────────
+  // ── Boot ───────────────────────────────────────────────────────────────────
   function tryBoot() {
-    const c = getGameCanvas();
-    if (c && c.width > 150) {
-      setTimeout(() => { if (!overlay) buildOverlay(); }, 2000);
-    } else {
-      setTimeout(tryBoot, 600);
-    }
+    const c = getGC();
+    if (c && c.width > 150) { setTimeout(()=>{ if(!overlay)buildOverlay(); }, 1500); }
+    else setTimeout(tryBoot, 600);
   }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', tryBoot);
-  } else {
-    tryBoot();
-  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', tryBoot);
+  else tryBoot();
 
 })();
