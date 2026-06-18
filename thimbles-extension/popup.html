@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Thimbles Color Tracker</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 220px;
+      background: #1a1a2e;
+      color: #eee;
+      font-family: Arial, sans-serif;
+      padding: 14px;
+    }
+    h2 {
+      font-size: 14px;
+      font-weight: 900;
+      letter-spacing: 0.5px;
+      margin-bottom: 10px;
+      color: #f0c040;
+      text-align: center;
+    }
+    .subtitle {
+      font-size: 10px;
+      color: #aaa;
+      text-align: center;
+      margin-bottom: 14px;
+    }
+    .thimble-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 8px;
+      background: #16213e;
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .dot {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      border: 2px solid rgba(255,255,255,0.3);
+    }
+    .label {
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .sub {
+      font-size: 10px;
+      color: #888;
+    }
+    .note {
+      font-size: 9.5px;
+      color: #666;
+      margin-top: 12px;
+      line-height: 1.5;
+      text-align: center;
+    }
+    .status {
+      font-size: 10px;
+      background: #0f3460;
+      border-radius: 6px;
+      padding: 5px 8px;
+      color: #7ec8e3;
+      margin-top: 10px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <h2>🎯 Thimbles Color Tracker</h2>
+  <p class="subtitle">Visual thimble identification</p>
+
+  <div class="thimble-row">
+    <div class="dot" style="background:#dc2626;"></div>
+    <div>
+      <div class="label">RED — Thimble 1</div>
+      <div class="sub">Left starting position</div>
+    </div>
+  </div>
+
+  <div class="thimble-row">
+    <div class="dot" style="background:#2563eb;"></div>
+    <div>
+      <div class="label">BLUE — Thimble 2</div>
+      <div class="sub">Middle starting position</div>
+    </div>
+  </div>
+
+  <div class="thimble-row">
+    <div class="dot" style="background:#16a34a;"></div>
+    <div>
+      <div class="label">GREEN — Thimble 3</div>
+      <div class="sub">Right starting position</div>
+    </div>
+  </div>
+
+  <div class="status">
+    ✅ Active on Thimbles game pages
+  </div>
+
+  <p class="note">
+    Colors are for fun &amp; visual tracking only.<br>
+    Evoplay Thimbles uses certified RNG — outcomes are random.
+  </p>
+</body>
+</html>
